@@ -1,5 +1,9 @@
 import datetime
 import os
+import uuid
+
+from langchain_openai import ChatOpenAI
+
 from chemgraph.tools.openai_loader import load_openai_model
 from chemgraph.tools.alcf_loader import load_alcf_model
 from chemgraph.tools.local_model_loader import load_ollama_model
@@ -27,8 +31,11 @@ from chemgraph.prompt.multi_agent_prompt import (
 from chemgraph.graphs.single_agent import construct_single_agent_graph
 from chemgraph.graphs.python_relp_agent import construct_relp_graph
 from chemgraph.graphs.multi_agent import contruct_multi_agent_graph
+from chemgraph.graphs.multi_agent_academy import contruct_multi_agent_academy_graph
 from chemgraph.graphs.graspa_agent import construct_graspa_graph
 from chemgraph.graphs.mock_agent import construct_mock_agent_graph
+
+from academy.manager import Manager
 
 import logging
 
@@ -105,6 +112,39 @@ class ChemGraph:
 
     def __init__(
         self,
+        llm: ChatOpenAI,
+        workflow,
+        workflow_type: str = "single_agent",
+        structured_output: bool = False,
+        return_option: str = "last_message",
+        recursion_limit: int = 50,
+        generate_report: bool = False,
+        system_prompt: str = single_agent_prompt,
+        formatter_prompt: str = formatter_prompt,
+        planner_prompt: str = planner_prompt,
+        executor_prompt: str = executor_prompt,
+        aggregator_prompt: str = aggregator_prompt,
+        formatter_multi_prompt: str = formatter_multi_prompt,
+        report_prompt: str = report_prompt,
+    ):
+        self.llm = llm
+        self.workflow = workflow
+        self.workflow_type = workflow_type
+        self.structured_output = structured_output
+        self.generate_report = generate_report
+        self.return_option = return_option
+        self.recursion_limit = recursion_limit
+        self.system_prompt = (single_agent_prompt,)
+        self.formatter_prompt = (formatter_prompt,)
+        self.planner_prompt = (planner_prompt,)
+        self.executor_prompt = (executor_prompt,)
+        self.aggregator_prompt = (aggregator_prompt,)
+        self.formatter_multi_prompt = (formatter_multi_prompt,)
+        self.report_prompt = (report_prompt,)
+
+    @classmethod
+    async def new(
+        cls,
         model_name: str = "gpt-4o-mini",
         workflow_type: str = "single_agent",
         base_url: str = None,
@@ -120,6 +160,7 @@ class ChemGraph:
         formatter_multi_prompt: str = formatter_multi_prompt,
         generate_report: bool = False,
         report_prompt: str = report_prompt,
+        manager: Manager | None = None,
     ):
         try:
             # Use hardcoded optimal values for tool calling
@@ -193,67 +234,84 @@ class ChemGraph:
             logger.error(f"Exception thrown when loading {model_name}: {str(e)}")
             raise e
 
-        self.workflow_type = workflow_type
-        self.model_name = model_name
-        self.system_prompt = system_prompt
-        self.formatter_prompt = formatter_prompt
-        self.structured_output = structured_output
-        self.generate_report = generate_report
-        self.report_prompt = report_prompt
-        self.return_option = return_option
-        self.recursion_limit = recursion_limit
-        self.planner_prompt = planner_prompt
-        self.executor_prompt = executor_prompt
-        self.aggregator_prompt = aggregator_prompt
-        self.formatter_multi_prompt = formatter_multi_prompt
-        self.workflow_map = {
+        workflow_map = {
             "single_agent": {"constructor": construct_single_agent_graph},
             "multi_agent": {"constructor": contruct_multi_agent_graph},
+            "multi_agent_academy": {"constructor": contruct_multi_agent_academy_graph},
             "python_relp": {"constructor": construct_relp_graph},
             "graspa": {"constructor": construct_graspa_graph},
             "mock_agent": {"constructor": construct_mock_agent_graph},
         }
 
-        if workflow_type not in self.workflow_map:
+        if workflow_type not in workflow_map:
             raise ValueError(
-                f"Unsupported workflow type: {workflow_type}. Available types: {list(self.workflow_map.keys())}"
+                f"Unsupported workflow type: {workflow_type}. Available types: {list(workflow_map.keys())}"
             )
 
-        if self.workflow_type == "single_agent":
-            self.workflow = self.workflow_map[workflow_type]["constructor"](
+        if workflow_type == "single_agent":
+            workflow = workflow_map[workflow_type]["constructor"](
                 llm,
-                self.system_prompt,
-                self.structured_output,
-                self.formatter_prompt,
-                self.generate_report,
-                self.report_prompt,
+                system_prompt,
+                structured_output,
+                formatter_prompt,
+                generate_report,
+                report_prompt,
             )
-        elif self.workflow_type == "multi_agent":
-            self.workflow = self.workflow_map[workflow_type]["constructor"](
+        elif workflow_type == "multi_agent":
+            workflow = workflow_map[workflow_type]["constructor"](
                 llm,
-                planner_prompt=self.planner_prompt,
-                aggregator_prompt=self.aggregator_prompt,
-                executor_prompt=self.executor_prompt,
-                formatter_prompt=self.formatter_multi_prompt,
-                structured_output=self.structured_output,
+                planner_prompt=planner_prompt,
+                aggregator_prompt=aggregator_prompt,
+                executor_prompt=executor_prompt,
+                formatter_prompt=formatter_multi_prompt,
+                structured_output=structured_output,
             )
-        elif self.workflow_type == "python_relp":
-            self.workflow = self.workflow_map[workflow_type]["constructor"](
+        elif workflow_type == "multi_agent_academy":
+            if manager is None:
+                raise ValueError("Cannot run academy graph without manager.")
+            workflow = await workflow_map[workflow_type]["constructor"](
                 llm,
-                self.system_prompt,
+                manager,
+                planner_prompt=planner_prompt,
+                aggregator_prompt=aggregator_prompt,
+                executor_prompt=executor_prompt,
+                formatter_prompt=formatter_multi_prompt,
+                structured_output=structured_output,
             )
-        elif self.workflow_type == "graspa":
-            self.workflow = self.workflow_map[workflow_type]["constructor"](
+        elif workflow_type == "python_relp":
+            workflow = workflow_map[workflow_type]["constructor"](
                 llm,
-                self.system_prompt,
-                self.structured_output,
-                self.formatter_prompt,
+                system_prompt,
             )
-        elif self.workflow_type == "mock_agent":
-            self.workflow = self.workflow_map[workflow_type]["constructor"](
+        elif workflow_type == "graspa":
+            workflow = workflow_map[workflow_type]["constructor"](
+                llm,
+                system_prompt,
+                structured_output,
+                formatter_prompt,
+            )
+        elif workflow_type == "mock_agent":
+            workflow = workflow_map[workflow_type]["constructor"](
                 llm=llm,
-                system_prompt=self.system_prompt,
+                system_prompt=system_prompt,
             )
+
+        return cls(
+            llm,
+            workflow,
+            workflow_type,
+            structured_output,
+            return_option,
+            recursion_limit,
+            generate_report,
+            system_prompt,
+            formatter_prompt,
+            planner_prompt,
+            executor_prompt,
+            aggregator_prompt,
+            formatter_multi_prompt,
+            report_prompt,
+        )
 
     def visualize(self):
         """Visualize the LangGraph graph structure.
@@ -365,26 +423,34 @@ class ChemGraph:
 
             # Add prompts depending on workflow_type
             if self.workflow_type in {"single_agent", "graspa", "python_relp"}:
-                output_data.update({
-                    "system_prompt": self.system_prompt,
-                    "formatter_prompt": self.formatter_prompt,
-                })
+                output_data.update(
+                    {
+                        "system_prompt": self.system_prompt,
+                        "formatter_prompt": self.formatter_prompt,
+                    }
+                )
             elif self.workflow_type == "mock_agent":
-                output_data.update({
-                    "system_prompt": self.system_prompt,
-                })
+                output_data.update(
+                    {
+                        "system_prompt": self.system_prompt,
+                    }
+                )
             elif self.workflow_type == "multi_agent":
-                output_data.update({
-                    "planner_prompt": self.planner_prompt,
-                    "executor_prompt": self.executor_prompt,
-                    "aggregator_prompt": self.aggregator_prompt,
-                    "formatter_prompt": self.formatter_multi_prompt,
-                })
+                output_data.update(
+                    {
+                        "planner_prompt": self.planner_prompt,
+                        "executor_prompt": self.executor_prompt,
+                        "aggregator_prompt": self.aggregator_prompt,
+                        "formatter_prompt": self.formatter_multi_prompt,
+                    }
+                )
             else:
-                output_data.update({
-                    "system_prompt": "unknown",
-                    "formatter_prompt": "unknown",
-                })
+                output_data.update(
+                    {
+                        "system_prompt": "unknown",
+                        "formatter_prompt": "unknown",
+                    }
+                )
 
             with open(file_path, "w", encoding="utf-8") as json_file:
                 json.dump(output_data, json_file, indent=4)
@@ -393,6 +459,39 @@ class ChemGraph:
         except Exception as e:
             print("Error with write_state: ", str(e))
             return "Error"
+
+    async def arun(self, query: str, config=None):
+        if self.workflow_type != "multi_agent_academy":
+            raise ValueError(
+                f"Cannot run arun with non async workflow type {self.workflow_type}"
+            )
+
+        inputs = {"messages": query}
+        prev_messages = []
+
+        async for s in self.workflow.astream(
+            inputs, stream_mode="values", config=config
+        ):
+            if "messages" in s and s["messages"] != prev_messages:
+                new_message = s["messages"][-1]
+                new_message.pretty_print()
+                logger.info(new_message)
+                prev_messages = s["messages"]
+
+        log_id = str(uuid.uuid4())
+        log_dir = os.path.join("logs", log_id)
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "state.json")
+        self.write_state(config=config, file_path=log_path)
+
+        if self.return_option == "last_message":
+            return s["messages"][-1]
+        elif self.return_option == "state":
+            return serialize_state(self.get_state(config=config))
+        else:
+            raise ValueError(
+                f"Return option {self.return_option} is not supported. Only supports 'last_message' or 'state'."
+            )
 
     def run(self, query: str, config=None):
         """Run the specified workflow with the given query.
@@ -420,7 +519,6 @@ class ChemGraph:
         Exception
             If there is an error running the workflow
         """
-        import uuid
 
         try:
             if config is None:
@@ -435,7 +533,12 @@ class ChemGraph:
             # Construct the workflow graph
             workflow = self.workflow
 
-            if self.workflow_type in {"single_agent", "graspa", "python_relp", "mock_agent"}:
+            if self.workflow_type in {
+                "single_agent",
+                "graspa",
+                "python_relp",
+                "mock_agent",
+            }:
                 inputs = {"messages": query}
 
                 prev_messages = []
@@ -460,7 +563,7 @@ class ChemGraph:
                     raise ValueError(
                         f"Return option {self.return_option} is not supported. Only supports 'last_message' or 'state'."
                     )
-            elif self.workflow_type == "multi_agent":
+            elif self.workflow_type in {"multi_agent"}:
                 inputs = {"messages": query}
                 prev_messages = []
 
